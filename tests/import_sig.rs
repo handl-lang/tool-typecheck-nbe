@@ -356,6 +356,45 @@ fn zero_arg_call_on_meta_domain_fails() {
     );
 }
 
+/// `() ~> body` — the empty params list is the *unit* domain
+/// (`Unit -> body`), so `f()` peels it exactly like a host op's
+/// `Unit -> T` signature (`lib-js`'s `worker` module relies on this
+/// spelling for its `node_runtime()`/`install_worker_builtin()` calls).
+#[test]
+fn zero_arg_call_on_unit_arrow() {
+    let lang = canonical_lang();
+    let ast = parse(&lang, "do {\nf := () ~> 42\ny := f()\n}");
+    let result = engine()
+        .typecheck(&lang, &TypecheckRequest::new(ast))
+        .expect("typecheck should succeed");
+    assert!(
+        result
+            .node_types
+            .values()
+            .any(|v| tag(v) == Some("type.number")),
+        "() ~> 42 should synth Unit -> Number and f() Number: {result:?}"
+    );
+}
+
+/// `() ~> T` in *type* position (an annotation) elaborates to
+/// `type.function{param: type.unit}` — the same unit-domain reading
+/// the term-position `synth_function` gives the arrow.
+#[test]
+fn unit_arrow_type_annotation() {
+    let lang = canonical_lang();
+    let ast = parse(&lang, "do {\nf := (() ~> true) : () ~> Bool\n}");
+    let result = engine()
+        .typecheck(&lang, &TypecheckRequest::new(ast))
+        .expect("typecheck should succeed");
+    assert!(
+        result
+            .node_types
+            .values()
+            .any(|v| tag(v) == Some("type.function")),
+        "() ~> Bool annotation should synth a type.function: {result:?}"
+    );
+}
+
 /// Globals map smoke: the engine's own `with_global` path is untouched.
 #[test]
 fn empty_module_has_empty_signature() {

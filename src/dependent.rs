@@ -3746,6 +3746,22 @@ impl NbeTypecheckEngine {
                             return Ok(make_tag(ctx, "type.pi", m));
                         }
                     }
+                    // `() ~> B` in type position — the empty `paren`
+                    // params list is the *unit* domain (`Unit -> B`),
+                    // the same reading `synth_function` gives the
+                    // term-position arrow: `f()` peels `type.unit`
+                    // via `nullary_domain`. Not a `type.pi` — `()`
+                    // binds no name.
+                    if param_nodes.is_empty()
+                        && ast.get(params_idx).is_some_and(|p| p.kind == "paren")
+                    {
+                        let dom = make_tag(ctx, "type.unit", Map::new());
+                        let cod = self.dep_synth_type(lang, ast, body_idx.index(), ctx)?;
+                        let mut m = Map::new();
+                        m.insert("param".to_string(), dom);
+                        m.insert("body".to_string(), cod);
+                        return Ok(make_tag(ctx, "type.function", m));
+                    }
                     // The params child is a type expression — a `paren`-wrapped
                     // list takes its last child as the domain (the `A -> B`
                     // convention); any other node (`call` former

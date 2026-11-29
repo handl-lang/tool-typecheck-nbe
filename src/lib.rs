@@ -2507,7 +2507,37 @@ impl NbeTypecheckEngine {
                         .param_names(ast, params_node)
                         .map_err(|e| LangError::engine_node(e.to_string(), node))?;
                     let array_pattern = lang.is_array_pattern(params_node);
-                    if !array_pattern && param_names.len() == 1 && rest_name.is_none() {
+                    if !array_pattern && param_names.is_empty() && rest_name.is_none() {
+                        // `() ~> body` — the empty params list is the
+                        // *unit* domain (`Unit -> body`), not an empty
+                        // tuple: `f()` peels `type.unit` via
+                        // `synth_call_no_args`/`nullary_domain`, matching
+                        // eval where `()` passes zero args. An empty
+                        // *array* pattern (`[] ~> body`) keeps the
+                        // `type.array{elements: []}` reading below — it
+                        // consumes one array argument.
+                        let param_type = ctx
+                            .registry
+                            .construct("type.unit", &Value::Null)
+                            .ok_or_else(|| {
+                                LangError::engine_node(
+                                    "synth_function: construct failed for type.unit",
+                                    node,
+                                )
+                            })?;
+                        let body_type = self.synth_node(lang, ast, body_ref, ctx)?;
+                        let param_type = self.zonk(&param_type, ctx);
+                        let body_type = self.zonk(&body_type, ctx);
+                        let payload = serde_json::json!({"param": param_type, "body": body_type});
+                        ctx.registry
+                            .construct("type.function", &payload)
+                            .ok_or_else(|| {
+                                LangError::engine_node(
+                                    "synth_function: construct failed for type.function",
+                                    node,
+                                )
+                            })
+                    } else if !array_pattern && param_names.len() == 1 && rest_name.is_none() {
                         let param_meta = ctx.fresh_meta();
                         let param_type = meta_value(param_meta);
                         ctx.extend(param_names[0].clone(), param_type.clone());
