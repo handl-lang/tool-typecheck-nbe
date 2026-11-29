@@ -3005,6 +3005,31 @@ impl NbeTypecheckEngine {
                     if container_type.get("__tag__").and_then(|t| t.as_str()) == Some("type.array")
                         || (container_type.get("element").is_some() && field_index.is_some())
                     {
+                        // Tuple/product convention: `type.array{elements:
+                        // [T0, T1, …]}` — the shape `***`/`&&&`/`paren`
+                        // produce and `(a, b) ~>` params consume. A numeric
+                        // projection `.0`/`.1`/`[i]` selects `elements[i]`;
+                        // the named `first`/`second` projections mirror the
+                        // runtime `Pair` view.
+                        if let Some(els) =
+                            container_type.get("elements").and_then(Value::as_array)
+                        {
+                            let pos = field_index.map(|i| i as usize).or_else(|| {
+                                field_name.as_deref().and_then(|n| match n {
+                                    "first" => Some(0usize),
+                                    "second" => Some(1usize),
+                                    _ => None,
+                                })
+                            });
+                            if let Some(i) = pos {
+                                return els.get(i).cloned().ok_or_else(|| {
+                                    LangError::engine(format!(
+                                        "record_field_type: tuple index {i} out of bounds ({} elements)",
+                                        els.len()
+                                    ))
+                                });
+                            }
+                        }
                         let element_type = container_type.get("element").ok_or_else(|| {
                             LangError::engine(format!(
                                 "record_field_type: array type has no 'element' field: {:?}",
@@ -3176,6 +3201,38 @@ impl NbeTypecheckEngine {
                                 LangError::engine(format!(
                                     "record_field_type: inductive.spec has no field '{field_name}'"
                                 ))
+                            });
+                    }
+                    // Domain-encoded type values — the `Val` quote
+                    // spellings (`__former__`/`__sym__`/`__neutral__`/
+                    // `__type__`). A `Former{type.hom}` application is the
+                    // canonical `A ~[n]~> B` cell type (ADR-0153): its
+                    // `inputs`/`output` projections yield the endpoint
+                    // types — the `Arrow{inputs, output}` record fields
+                    // the legacy encoding exposed. Any other
+                    // domain-encoded receiver is a statically opaque type
+                    // former/sym — project to `type.unknown` rather than
+                    // erroring on a `fields` object that cannot exist.
+                    if dependent::is_domain_encoded(&container_type) {
+                        if let Some(args) = dependent::json_hom_args(&container_type) {
+                            let projected = match field_name.as_str() {
+                                "inputs" | "source" => args.get(1),
+                                "output" | "target" => args.get(2),
+                                _ => None,
+                            };
+                            return projected.cloned().ok_or_else(|| {
+                                LangError::engine(format!(
+                                    "record_field_type: type.hom has no projection '{field_name}'"
+                                ))
+                            });
+                        }
+                        return ctx
+                            .registry
+                            .construct("type.unknown", &Value::Null)
+                            .ok_or_else(|| {
+                                LangError::engine(
+                                    "record_field_type: construct type.unknown failed",
+                                )
                             });
                     }
                     let fields = container_type

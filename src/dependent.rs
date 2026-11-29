@@ -682,6 +682,41 @@ pub(crate) fn is_domain_encoded(v: &Value) -> bool {
     }
 }
 
+/// The `args` of a boundary-JSON `Former{type.hom}` application —
+/// `Hom(d, src, tgt[, mode])` — or `None` when `v` is not a `type.hom`
+/// former. Both spellings are recognized, mirroring [`json_mode_hom`]:
+/// quote's `{"__former__": {"sym": S, "args": […]}}` and the surface
+/// `{"__former__": S, "indices": […]}`.
+pub(crate) fn json_hom_args(v: &Value) -> Option<&Vec<Value>> {
+    let f = v.get("__former__")?;
+    let hom = checker::type_sym("type.hom").handle();
+    let head_is_hom = |s: &Value| -> bool {
+        let inner = s.get("__sym__").unwrap_or(s);
+        if let Some(h) = inner.get("handle").and_then(Value::as_u64) {
+            return h == hom;
+        }
+        matches!(
+            inner.get("name").and_then(Value::as_str),
+            Some("type.hom" | "hom")
+        )
+    };
+    let args = if let Some(obj) = f.as_object() {
+        if let Some(s) = obj.get("sym") {
+            if !head_is_hom(s) {
+                return None;
+            }
+            obj.get("args").or_else(|| obj.get("indices"))?
+        } else if head_is_hom(f) {
+            v.get("indices")?
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    args.as_array()
+}
+
 /// Whether a boundary `__former__` JSON reifies a `type.hom`
 /// application carrying the mode index (≥4 args — pl-0002 M2). Both
 /// spellings are recognized: quote's `{"__former__": {"sym": S,
@@ -3762,25 +3797,16 @@ impl NbeTypecheckEngine {
                         m.insert("body".to_string(), cod);
                         return Ok(make_tag(ctx, "type.function", m));
                     }
-                    // The params child is a type expression — a `paren`-wrapped
-                    // list takes its last child as the domain (the `A -> B`
-                    // convention); any other node (`call` former
+                    // The params child is a type expression — synthesize
+                    // it whole: a `paren`-wrapped list reads through the
+                    // `paren` arm (single child unwraps, `(A, B, …)`
+                    // mints the positional `type.array{elements}`
+                    // product the `(a, b, …) ~>` lambda params encode —
+                    // P-015's `(Number * Number) ~> Number` contract
+                    // form), and any other node (`call` former
                     // applications like `Vec(n, a)`, `var`, …) IS
                     // the domain.
-                    let dom_idx = if let Some(p) = ast.get(params_idx) {
-                        if p.kind == "paren" {
-                            children_of(p)
-                                .and_then(|k| k.last())
-                                .and_then(Value::as_u64)
-                                .map(|i| AstRef::new(i as usize))
-                                .unwrap_or(params_idx)
-                        } else {
-                            params_idx
-                        }
-                    } else {
-                        params_idx
-                    };
-                    let dom = self.dep_synth_type(lang, ast, dom_idx.index(), ctx)?;
+                    let dom = self.dep_synth_type(lang, ast, params_idx.index(), ctx)?;
                     let cod = self.dep_synth_type(lang, ast, body_idx.index(), ctx)?;
                     let mut m = Map::new();
                     m.insert("param".to_string(), dom);
@@ -4020,6 +4046,19 @@ impl NbeTypecheckEngine {
                             None => dim_meta(ctx),
                         }
                     };
+                    // `A ~[1]~> B` / `A ~>[1] B` — a literal dim-1
+                    // annotation IS the plain arrow (P-015: `~>[1]`
+                    // is the canonical contract spelling of `~>`),
+                    // so it reads as `type.function` and impls check
+                    // by ordinary arrow unification — `Hom(1, A, B)`
+                    // and `A ~> B` must not diverge. Non-literal or
+                    // higher dims keep the `Hom` former.
+                    if dim_inner.kind == "value" && dim_val.as_i64() == Some(1) {
+                        let mut m = Map::new();
+                        m.insert("param".to_string(), src);
+                        m.insert("body".to_string(), tgt);
+                        return Ok(make_tag(ctx, "type.function", m));
+                    }
                     let va = domain_lift(&src, ctx);
                     let vb = domain_lift(&tgt, ctx);
                     Ok(hom_former(dim_v, va, vb, ctx))
@@ -4059,6 +4098,27 @@ impl NbeTypecheckEngine {
                     let vb = domain_lift(&tgt, ctx);
                     Ok(hom_former_mode(dim_v, va, vb, Some(mode), ctx))
                 }
+                "binary.mul" => {
+                    // `A * B` in type position is the product type —
+                    // the `(Number * Number) ~> Number` contract
+                    // spelling (P-015 canonical contract form). The
+                    // `*` spine flattens left-to-right into
+                    // `type.array{elements}` — the same encoding a
+                    // `(a, b, …) ~>` lambda's params mint — so
+                    // impl-vs-sig unification is positional. Index
+                    // `*` inside former applications (`Vec(n * 2,
+                    // a)`) never reaches here: call arguments
+                    // elaborate through `node_index_or_type`.
+                    let mut idxs = Vec::new();
+                    self.product_operand_idxs(ast, ctx, idx, &mut idxs);
+                    let mut els = Vec::with_capacity(idxs.len());
+                    for i in idxs {
+                        els.push(self.dep_synth_type(lang, ast, i, ctx)?);
+                    }
+                    let mut m = Map::new();
+                    m.insert("elements".to_string(), Value::Array(els));
+                    Ok(make_tag(ctx, "type.array", m))
+                }
                 "absurd" | "if" | "match" | "object" | "index" => {
                     // Non-type positions in annotations — leave them open.
                     let mut m = Map::new();
@@ -4075,6 +4135,41 @@ impl NbeTypecheckEngine {
                 }
             }
         })
+    }
+
+    /// Operand node indices of a `*` product spine, left to right —
+    /// `A * B * C` parses `binary.mul(binary.mul(A, B), C)` and
+    /// flattens to `[A, B, C]`; every non-`binary.mul` node is a leaf
+    /// operand. Mirrors `dep_synth_type`'s source/spec arena fallback
+    /// (PL-0003 I2).
+    fn product_operand_idxs(
+        &self,
+        ast: &Ast,
+        ctx: &TypecheckContext,
+        idx: usize,
+        out: &mut Vec<usize>,
+    ) {
+        let node = ast.get(AstRef::new(idx)).or_else(|| {
+            ctx.spec_ast
+                .as_ref()
+                .and_then(|a| a.get(AstRef::new(idx)))
+        });
+        let kids = node.and_then(|n| {
+            if n.kind == "binary.mul" {
+                children_of(n)
+            } else {
+                None
+            }
+        });
+        if let Some(k) = kids
+            && k.len() >= 2
+            && let (Some(l), Some(r)) = (k[0].as_u64(), k[1].as_u64())
+        {
+            self.product_operand_idxs(ast, ctx, l as usize, out);
+            self.product_operand_idxs(ast, ctx, r as usize, out);
+            return;
+        }
+        out.push(idx);
     }
 
     /// `var` in type position — ctor-sig instantiation, family →
@@ -7351,6 +7446,40 @@ impl NbeTypecheckEngine {
                     };
                     self.unify_equiv_record(equiv_t, record_t, ctx)
                 }
+                (Some("type.array"), Some("type.array"))
+                    if a.get("elements").is_some() && b.get("elements").is_some() =>
+                {
+                    // Positional product `type.array{elements: [T1,
+                    // …, Tn]}` — the encoding `dep_synth_type`
+                    // mints for `(A, B, …)`/`A * B * …` contract
+                    // domains and `synth_function` for `(a, b, …) ~>`
+                    // params (P-015). `elements` is a JSON array of
+                    // types, which the generic same-tag field loop
+                    // cannot unify — compare element-wise through
+                    // `dep_unify` so metas and `family_app` indices
+                    // inside elements still solve. Arity is part of
+                    // the type. `element`-only (homogeneous) arrays
+                    // fall through to the structural path, which
+                    // unifies the `element` field as a plain type.
+                    let ea = a.get("elements").and_then(Value::as_array);
+                    let eb = b.get("elements").and_then(Value::as_array);
+                    match (ea, eb) {
+                        (Some(xa), Some(xb)) => {
+                            if xa.len() != xb.len() {
+                                return Err(LangError::engine(format!(
+                                    "typecheck: cannot unify — expected {}, got {}",
+                                    display_type(b, ctx),
+                                    display_type(a, ctx)
+                                )));
+                            }
+                            for (x, y) in xa.iter().zip(xb.iter()) {
+                                self.dep_unify(x, y, ctx)?;
+                            }
+                            Ok(())
+                        }
+                        _ => self.unify(a, b, ctx),
+                    }
+                }
                 _ => {
                     // Mode-carrying `Hom(d, s, t, m)` types (pl-0002
                     // M3): graded-arrow cell types check by *directed*
@@ -7718,8 +7847,28 @@ impl NbeTypecheckEngine {
         let old_results = ctx.results.clone();
         // Every bound name enters at the domain — destructured params
         // (`([x, y]) ~>`) bind several names to the one pi domain.
-        for n in &names {
-            ctx.extend(n.clone(), dom.clone());
+        // Tuple-domain destructuring (P-015): a
+        // `type.array{elements: [T1, …, Tn]}` domain with exactly
+        // `names.len()` elements binds `name_i` to `Ti` — the
+        // `(a, b, …) ~>` product reading `dep_synth_type`/
+        // `synth_function` share. Any other domain shape (or an
+        // arity mismatch the unifier will reject) keeps the
+        // every-name-at-domain reading.
+        let elems = if tag_of(&dom) == Some("type.array") {
+            dom.get("elements").and_then(Value::as_array)
+        } else {
+            None
+        };
+        if let Some(es) = elems
+            && es.len() == names.len()
+        {
+            for (n, t) in names.iter().zip(es.iter()) {
+                ctx.extend(n.clone(), t.clone());
+            }
+        } else {
+            for n in &names {
+                ctx.extend(n.clone(), dom.clone());
+            }
         }
         let pname = names.first().cloned().unwrap_or_else(|| "x".to_string());
         // The closure variable resolves to the function's own binder as a
@@ -11709,6 +11858,30 @@ impl NbeTypecheckEngine {
                 Ok(make_tag(ctx, "type.function", m))
             }
             _ => {
+                // `v >>> f` where `v` is a plain value (not an arrow):
+                // the eval `flow` feeds the value through the arrow —
+                // *application*, so the result is `f`'s codomain after
+                // unifying `v`'s type with `f`'s domain. Arrow-ish and
+                // opaque LHS types keep the structural `Comp` fallback.
+                if tag_of(g_ty) == Some("type.function")
+                    && matches!(
+                        tag_of(f_ty),
+                        Some(
+                            "type.number"
+                                | "type.string"
+                                | "type.bool"
+                                | "type.null"
+                                | "type.array"
+                                | "type.record"
+                                | "type.unit"
+                        )
+                    )
+                {
+                    let g_param = g_ty.get("param").cloned().unwrap_or(Value::Null);
+                    let g_body = g_ty.get("body").cloned().unwrap_or(Value::Null);
+                    self.dep_unify(f_ty, &g_param, ctx)?;
+                    return Ok(g_body);
+                }
                 // Structural fallback: an opaque `Comp` record.
                 let mut m = Map::new();
                 m.insert("f".to_string(), f_ty.clone());
@@ -12369,18 +12542,64 @@ impl NbeTypecheckEngine {
                     };
                     match domains {
                         Some(domains) if !domains.is_empty() => {
-                            self.check_node(lang, ast, arg_ref, &domains[0], ctx)?;
-                            if domains.len() > 1 {
-                                let mut rem = cur.as_object().cloned().unwrap_or_default();
-                                let mut dom = Map::new();
-                                dom.insert(
-                                    "elements".to_string(),
-                                    Value::Array(domains[1..].to_vec()),
+                            // `f(p)` — a *single* argument that is itself
+                            // a positional tuple (`***`/`&&&` products,
+                            // `(a, b) ~>` domains — the
+                            // `type.array{elements}` encoding): the
+                            // evaluator spreads pair/array operands
+                            // across the arrow's domains, so this is a
+                            // whole application against the full `param`,
+                            // not a partial application against
+                            // `elements[0]`.
+                            if kids.len() == 2 {
+                                let arg_ty = zonk_index(
+                                    &self.synth_node(lang, ast, arg_ref, ctx)?,
+                                    ctx,
                                 );
-                                rem.insert("param".to_string(), make_tag(ctx, "type.array", dom));
-                                Value::Object(rem)
+                                if tag_of(&arg_ty) == Some("type.array")
+                                    && arg_ty
+                                        .get("elements")
+                                        .and_then(Value::as_array)
+                                        .is_some()
+                                {
+                                    self.dep_unify(&arg_ty, &param, ctx)?;
+                                    cur.get("body").cloned().unwrap_or(Value::Null)
+                                } else {
+                                    self.check_node(lang, ast, arg_ref, &domains[0], ctx)?;
+                                    if domains.len() > 1 {
+                                        let mut rem = cur.as_object().cloned().unwrap_or_default();
+                                        let mut dom = Map::new();
+                                        dom.insert(
+                                            "elements".to_string(),
+                                            Value::Array(domains[1..].to_vec()),
+                                        );
+                                        rem.insert(
+                                            "param".to_string(),
+                                            make_tag(ctx, "type.array", dom),
+                                        );
+                                        Value::Object(rem)
+                                    } else {
+                                        cur.get("body").cloned().unwrap_or(Value::Null)
+                                    }
+                                }
                             } else {
-                                cur.get("body").cloned().unwrap_or(Value::Null)
+                                self.check_node(lang, ast, arg_ref, &domains[0], ctx)?;
+                                if domains.len() > 1 {
+                                    let mut rem =
+                                        cur.as_object().cloned().unwrap_or_default();
+                                    let mut dom = Map::new();
+                                    dom.insert(
+                                        "elements".to_string(),
+                                        Value::Array(domains[1..].to_vec()),
+                                    );
+                                    rem.insert(
+                                        "param".to_string(),
+                                        make_tag(ctx, "type.array", dom),
+                                    );
+                                    Value::Object(rem)
+                                } else {
+                                    cur.get("body").cloned().unwrap_or(Value::Null)
+                                }
                             }
                         }
                         _ => {
@@ -14437,6 +14656,64 @@ impl NbeTypecheckEngine {
             }
             return Ok(unit(ctx));
         }
+        // `export x: T ~> U` — a type signature. Checked *before* the
+        // bare re-export arm: a `type-annot` child carries `payload.name`
+        // too, so `node_name` alone cannot tell `export x` from
+        // `export x: Sig`. The signature type is the annotation
+        // expression (`dep_synth_type` reads a `type-annot`'s `annot`
+        // role child and unwraps `paren`/`function`/`dim_arrow`
+        // wrappers); `name<b, …>` subjects bind their implicit index
+        // binders rigidly exactly like `synth_assign` does, so `T` in
+        // `export f<T>: T ~> T` elaborates as the rigid index var.
+        // The name also binds in Γ: a contract export
+        // (`export Mul: (N * N) ~> N`) is the module's type-alias
+        // surface — `export mul: Mul := …` and `x : Mul` annotations
+        // resolve `Mul` through `dep_synth_var_type`'s Γ arm like a
+        // `type.X :=` alias does.
+        if let Some((name, binders, ann_idx)) =
+            self.export_signature_parts(lang, ast, child, child_ref.index())
+        {
+            let binder_mark = ctx.mark();
+            let binder_results = ctx.results.clone();
+            for (bn, _) in &binders {
+                ctx.bind_result(bn.clone(), var_term(bn));
+                ctx.extend(bn.clone(), var_term(bn));
+            }
+            let ty = match self.dep_synth_type(lang, ast, ann_idx, ctx) {
+                Ok(t) => t,
+                Err(_) => match ast.get(AstRef::new(ann_idx)) {
+                    Some(n) => crate::interpret_type_expr(lang, ast, n, &ctx.registry)
+                        .unwrap_or_else(|_| self.type_unknown(ctx)),
+                    None => self.type_unknown(ctx),
+                },
+            };
+            // Wrap the elaborated signature in one implicit `type.pi`
+            // per binder — the same shape `synth_assign` records for
+            // `name<b, …> : T := v`, so `Sig_m` reads identically.
+            let ty = if binders.is_empty() {
+                ty
+            } else {
+                let mut w = ty;
+                for (bn, sort) in binders.iter().rev() {
+                    let param = match sort {
+                        Some(si) => self.dep_synth_type(lang, ast, *si, ctx)?,
+                        None => meta_value(ctx.fresh_meta()),
+                    };
+                    let mut m = Map::new();
+                    m.insert("param".to_string(), param);
+                    m.insert("body".to_string(), w);
+                    m.insert("implicit".to_string(), Value::Bool(true));
+                    m.insert("binder".to_string(), Value::String(bn.clone()));
+                    w = make_tag(ctx, "type.pi", m);
+                }
+                w
+            };
+            ctx.restore(binder_mark);
+            ctx.results = binder_results;
+            ctx.extend(name.clone(), ty.clone());
+            ctx.exports.push((name, ty));
+            return Ok(unit(ctx));
+        }
         if let Some(name) = node_name(child) {
             // `export x` / `export x from "path"` — re-export an existing
             // binding; record its Γ type (unknown if unbound — the
@@ -14448,16 +14725,48 @@ impl NbeTypecheckEngine {
             ctx.exports.push((name, ty));
             return Ok(unit(ctx));
         }
-        // `export x: T ~> U` — a type signature. The exported name is the
-        // annotation's subject; the signature type is the synthesized
-        // type-expression type of the child.
-        if let Some(name) = signature_name(ast, child) {
-            let ty = self
-                .synth_node(lang, ast, child_ref, ctx)
-                .unwrap_or_else(|_| self.type_unknown(ctx));
-            ctx.exports.push((name, ty));
-        }
         Ok(unit(ctx))
+    }
+
+    /// `export name: Sig` / `export name<b, …>: Sig` — a signature
+    /// child's `(name, implicit binders, annotation node index)`, or
+    /// `None` when the child is not a signature shape.
+    ///
+    /// The dominant shape is `type-annot{subject, annot}`: the subject
+    /// is a `var` (`export Mul: …`) or a `dimension`/`index_app` head
+    /// (`export f<T>: …` — [`Self::implicit_binder_head`] extracts the
+    /// name and binders); the `annot` child is the type expression.
+    /// The arrow-annotation shape (`function`/`dim_arrow` nesting a
+    /// `type-annot` in its src) surrenders the whole node as the type
+    /// expression via [`signature_name`].
+    fn export_signature_parts(
+        &self,
+        lang: &Language,
+        ast: &Ast,
+        node: &AstNode,
+        node_idx: usize,
+    ) -> Option<(String, Vec<(String, Option<usize>)>, usize)> {
+        if node.kind == "type-annot" || role_child_ref(lang, node, "annot").is_some() {
+            let kids = children_of(node)?;
+            let subj_ref = role_child_ref(lang, node, "subject").or_else(|| {
+                kids.first()
+                    .and_then(Value::as_u64)
+                    .map(|i| AstRef::new(i as usize))
+            })?;
+            let subj = ast.get(subj_ref)?;
+            let ann_idx = role_child_ref(lang, node, "annot")
+                .or_else(|| {
+                    kids.get(1)
+                        .and_then(Value::as_u64)
+                        .map(|i| AstRef::new(i as usize))
+                })?
+                .index();
+            let (name, binders) = self
+                .implicit_binder_head(lang, ast, subj)
+                .or_else(|| node_name(subj).map(|n| (n, Vec::new())))?;
+            return Some((name, binders, ann_idx));
+        }
+        signature_name(ast, node).map(|n| (n, Vec::new(), node_idx))
     }
 }
 
